@@ -357,6 +357,16 @@
         }
       }
     },
+    "Some shots couldn't be saved to Photos. They're in Files, On My iPhone, Raw." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Часть снимков не сохранилась в Фото. Они в Файлах: На iPhone, Raw."
+          }
+        }
+      }
+    },
     "Style" : {
       "localizations" : {
         "ru" : {

@@ -1,4 +1,5 @@
 import CoreGraphics
+import ImageIO
 import Foundation
 
 /// The parts of a DNG the development needs: the Bayer image's metadata and pixels. Supports
@@ -176,6 +177,15 @@ struct DNG: Sendable {
             active.replaceSubrange((row * width)..<((row + 1) * width), with: full[source..<(source + width)])
         }
         return active
+    }
+
+    /// The orientation tag the capture wrote, for a file whose shot record is gone; .up without one.
+    static func orientation(of url: URL) -> CGImagePropertyOrientation {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+              let value = properties[kCGImagePropertyOrientation as String] as? UInt32
+        else { return .up }
+        return CGImagePropertyOrientation(rawValue: value) ?? .up
     }
 
     /// Narrows the file's default crop to its central 1/`zoom`. This is how digital zoom reaches both the

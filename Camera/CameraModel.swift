@@ -173,12 +173,13 @@ final class CameraModel: ObservableObject {
     private var paused = false
 
     func start() async {
+        saveLeftovers()
         guard await AVCaptureDevice.requestAccess(for: .video) else {
             phase = .denied
             return
         }
         orientation.start()
-        CaptureFiles.purge()
+        CaptureFiles.removeTestBuildCopies()
         location.onDenied = { [weak self] in
             self?.saveLocation = false
             self?.show(String(localized: "Location access is off. Allow it in Settings."))
@@ -295,8 +296,10 @@ final class CameraModel: ObservableObject {
         let exposed: @Sendable () -> Void = { [weak self] in
             Task { @MainActor in self?.endExposure(of: number) }
         }
+        let backgroundTime = BackgroundTime("Shot")
 
         Task {
+            defer { backgroundTime.end() }
             let shot: CapturedRAW
             do {
                 shot = try await service.capture(rotationAngle: orientation.captureAngle, location: location, exposed: exposed)
@@ -311,8 +314,6 @@ final class CameraModel: ObservableObject {
 
             developing += 1
             defer { developing -= 1 }
-            // Photos copies the DNG in; the temporary file goes either way.
-            defer { CaptureFiles.remove(shot.dng) }
             let developed = try? await darkroom.develop(
                 dng: shot.dng,
                 orientation: shot.orientation,
@@ -343,6 +344,8 @@ final class CameraModel: ObservableObject {
                     style: developed?.style.title,
                     location: location
                 )
+                // Only now: until Photos has a copy, the file is the shot, and the next launch saves what's left.
+                CaptureFiles.remove(shot.dng)
                 gallery.refresh()
                 // Success is silent, like the stock camera; only say something when the result differs from the settings.
                 if developed == nil {
@@ -352,6 +355,55 @@ final class CameraModel: ObservableObject {
                 }
             } catch {
                 show(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Shots an earlier session didn't get into Photos, because it ended mid-queue or saving failed, are
+    /// developed with the current settings and saved. Listed before this session can capture, so nothing in
+    /// flight is picked up. A file Photos keeps rejecting is set aside so it doesn't fail every launch.
+    private func saveLeftovers() {
+        let leftovers = CaptureFiles.leftovers()
+        guard !leftovers.isEmpty else { return }
+        let format = format
+        let keepRAW = keepRAW
+        let quality = quality
+        let style = style
+        Task {
+            var failure: Error?
+            var setAside = false
+            for url in leftovers {
+                // shortcut: develops uncropped, a shot taken at 2x digital zoom comes back at 1x; the DNG keeps the full frame anyway.
+                let developed = try? await darkroom.develop(
+                    dng: url,
+                    orientation: DNG.orientation(of: url),
+                    as: format,
+                    quality: quality,
+                    location: nil,
+                    style: style,
+                    zoom: 1
+                )
+                do {
+                    _ = try await PhotoLibrary.save(
+                        raw: keepRAW || developed == nil ? url : nil,
+                        developed: developed,
+                        style: developed?.style.title,
+                        location: nil
+                    )
+                    CaptureFiles.remove(url)
+                } catch let error as PhotoLibrary.AccessDenied {
+                    // Not the file's fault: everything waits for access.
+                    failure = error
+                    break
+                } catch {
+                    if CaptureFiles.setAsideAfterFailedSave(url) { setAside = true } else { failure = error }
+                }
+            }
+            gallery.refresh()
+            if setAside {
+                show(String(localized: "Some shots couldn't be saved to Photos. They're in Files, On My iPhone, Raw."))
+            } else if let failure {
+                show(failure.localizedDescription)
             }
         }
     }
@@ -381,5 +433,23 @@ final class CameraModel: ObservableObject {
             guard !Task.isCancelled else { return }
             message = nil
         }
+    }
+}
+
+/// Background time for one shot, from shutter to Photos. Without it, leaving the app freezes development
+/// until the next visit, and if the system ends the app meanwhile, the next launch saves the DNG.
+@MainActor
+private final class BackgroundTime {
+    private var task = UIBackgroundTaskIdentifier.invalid
+
+    init(_ name: String) {
+        // Ended on expiry too, or iOS terminates the app; an unfinished shot resumes on return or waits on disk.
+        task = UIApplication.shared.beginBackgroundTask(withName: name) { self.end() }
+    }
+
+    func end() {
+        guard task != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(task)
+        task = .invalid
     }
 }

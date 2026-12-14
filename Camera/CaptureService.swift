@@ -783,7 +783,8 @@ private final class RawCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate 
         let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let url = CaptureFiles.newDNG()
         do {
-            try dng.write(to: url)
+            // Atomic, so an app ending mid-write leaves no truncated DNG for the next launch to save.
+            try dng.write(to: url, options: .atomic)
         } catch {
             self.error = error
             return
@@ -862,22 +863,54 @@ private final class Coalescer: @unchecked Sendable {
     }
 }
 
-/// Temporary DNGs between capture and saving to Photos.
+/// DNGs between capture and saving to Photos. Not in tmp, which the system may clear while the app isn't
+/// running: a shot that didn't reach Photos stays here until the next launch saves it.
 enum CaptureFiles {
-    static let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Captures", isDirectory: true)
+    static let directory = URL.applicationSupportDirectory.appendingPathComponent("Captures", isDirectory: true)
+    /// Where earlier versions kept them.
+    private static let tmpDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("Captures", isDirectory: true)
 
     static func newDNG() -> URL {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("dng")
     }
 
+    /// Shots Photos kept rejecting, where the Files app shows them: On My iPhone › Raw › Unsaved.
+    static let unsavedDirectory = URL.documentsDirectory.appendingPathComponent("Unsaved", isDirectory: true)
+
     static func remove(_ url: URL) {
         try? FileManager.default.removeItem(at: url)
+        UserDefaults.standard.removeObject(forKey: failuresKey(url))
     }
 
-    /// Leftovers of a session that ended mid-queue, and DNG copies a test build kept in Documents.
-    static func purge() {
-        try? FileManager.default.removeItem(at: directory)
+    /// Counts a failed save of a leftover and, at the third, moves it to `unsavedDirectory`.
+    /// - Returns: true when it was moved.
+    static func setAsideAfterFailedSave(_ url: URL) -> Bool {
+        let key = failuresKey(url)
+        let failures = UserDefaults.standard.integer(forKey: key) + 1
+        UserDefaults.standard.set(failures, forKey: key)
+        guard failures >= 3 else { return false }
+        try? FileManager.default.createDirectory(at: unsavedDirectory, withIntermediateDirectories: true)
+        guard (try? FileManager.default.moveItem(at: url, to: unsavedDirectory.appendingPathComponent(url.lastPathComponent))) != nil else {
+            return false
+        }
+        UserDefaults.standard.removeObject(forKey: key)
+        return true
+    }
+
+    private static func failuresKey(_ url: URL) -> String {
+        "saveFailures." + url.lastPathComponent
+    }
+
+    /// Shots a previous session didn't get into Photos. Only meaningful before this session captures.
+    static func leftovers() -> [URL] {
+        [directory, tmpDirectory]
+            .flatMap { (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? [] }
+            .filter { $0.pathExtension == "dng" }
+    }
+
+    /// DNG copies a test build kept in Documents.
+    static func removeTestBuildCopies() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         try? FileManager.default.removeItem(at: documents.appendingPathComponent("DNG", isDirectory: true))
     }
